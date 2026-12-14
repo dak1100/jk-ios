@@ -1,0 +1,34 @@
+name: JeepKey
+options:
+  bundleIdPrefix: com.example.jeepkey   # Impactor re-signs with your own Apple ID team; change if you like
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  JeepKey:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    scheme: {}
+    sources:
+      - JeepKey
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.jeepkey.app
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGN_IDENTITY: ""
+    info:
+      path: JeepKey/Info.plist
+      properties:
+        CFBundleDisplayName: Jeep Key
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        NSBluetoothAlwaysUsageDescription: "Jeep Key connects to your Jeep's key pod over Bluetooth to lock, unlock and start it."
+        NSNearbyInteractionUsageDescription: "Jeep Key measures the distance to your Jeep so it can unlock when you walk up."
+        UIBackgroundModes: [bluetooth-central, nearby-interaction]
