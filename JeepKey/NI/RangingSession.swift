@@ -69,7 +69,7 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
     }
 
     func session(_ session: NISession, didUpdate nearbyObjects: [NINearbyObject]) {
-        guard let d = nearbyObjects.first?.distance else { return }
+        guard let d = nearbyObjects.first?.distance, d > 0 else { return } // 0 m = invalid
         distance = d
         lastUpdate = Date()
         onPacket?()

@@ -53,5 +53,5 @@ erase only its Peer Manager pages (never a full chip erase, which wipes UWB cali
 | ACD characteristic | `95E8D9D5-D8EF-4721-9A4E-807375F53328` (encrypted read) |
 
 Messages: `0x0A` init -> pod `0x01` + accessory config data; phone `0x0B` + Apple shareable
-config -> pod `0x02` started; `0x0C` stop -> `0x03`; pod `0x2F` bubble notify.
+config -> pod `0x02` started; `0x0C` stop -> `0x03`; pod `0x2F` bubble notify; pod `0x30` own range `[dist_cm u16 LE][rssi i8][seq u8]` (needs pod firmware support; 0 cm ignored).
 Max 97 bytes per packet. Bonding is Just Works.

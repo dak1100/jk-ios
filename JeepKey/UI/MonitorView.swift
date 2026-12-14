@@ -20,6 +20,7 @@ struct MonitorView: View {
                 }
                 Section("UWB") {
                     row("Distance (phone)", ranging.distance.map { String(format: "%.2f m", $0) } ?? "—")
+                    row("Distance (pod)", podDistanceText)
                     row("Session", ranging.status)
                     Toggle("Background mode", isOn: $ranging.backgroundMode)
                     Button("Restart ranging") { pod.restartRanging() }
@@ -86,6 +87,13 @@ struct MonitorView: View {
     private var ageText: String {
         guard let t = pod.lastPacket else { return "—" }
         return String(format: "%.1f s ago", now.timeIntervalSince(t))
+    }
+
+    private var podDistanceText: String {
+        guard let cm = pod.podDistanceCm, let t = pod.podRangeAt,
+              now.timeIntervalSince(t) < PodLink.staleAfter else { return "—" }
+        let r = pod.podRssi.map { ", \($0) dBm" } ?? ""
+        return String(format: "%.2f m", Double(cm) / 100) + r
     }
 
     private var rssiText: String {

@@ -26,6 +26,9 @@ enum PodMessageID: UInt8 {
     case accessoryUwbDidStop = 0x03
     /// [0x2F][N][dist_cm u8][ASCII text]; sent when crossing 40 cm / 120 cm.
     case iOSNotify = 0x2F
+    /// [0x30][dist_cm u16 LE][rssi i8][seq u8]: the pod's own UWB distance.
+    /// Needs pod firmware support; ignored if the pod never sends it.
+    case podRange = 0x30
     // Phone -> pod
     case initialize = 0x0A
     case configureAndStart = 0x0B

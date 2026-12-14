@@ -26,6 +26,10 @@ final class PodLink: NSObject, ObservableObject {
     @Published private(set) var lastPacket: Date?
     @Published private(set) var inRange = false
     @Published private(set) var log: [String] = []
+    /// Distance the pod measured itself (cm), from message 0x30.
+    @Published private(set) var podDistanceCm: Int?
+    @Published private(set) var podRssi: Int?
+    @Published private(set) var podRangeAt: Date?
 
     let ranging = RangingSession()
 
@@ -125,6 +129,13 @@ final class PodLink: NSObject, ObservableObject {
             ranging.podSaysStarted()
         case .accessoryUwbDidStop:
             ranging.podSaysStopped()
+        case .podRange:
+            guard data.count >= 5 else { return }
+            let cm = Int(data[1]) | (Int(data[2]) << 8)
+            guard cm > 0 else { return } // 0 cm = invalid reading, ignore
+            podDistanceCm = cm
+            podRssi = Int(Int8(bitPattern: data[3]))
+            podRangeAt = Date()
         case .iOSNotify:
             if data.count >= 3 {
                 let text = String(decoding: data.dropFirst(3), as: UTF8.self)
@@ -163,7 +174,8 @@ final class PodLink: NSObject, ObservableObject {
     }
 
     func addLog(_ line: String) {
-        logger.log("\(line, privacy: .public)")
+        logger.notice("\(line, privacy: .public)")
+        NSLog("JeepKey: %@", line) // NSLog reliably reaches idevicesyslog
         let f = DateFormatter(); f.dateFormat = "HH:mm:ss.SSS"
         log.insert("\(f.string(from: Date()))  \(line)", at: 0)
         if log.count > 200 { log.removeLast(log.count - 200) }
@@ -222,6 +234,7 @@ extension PodLink: CBCentralManagerDelegate {
         rxChar = nil
         rssiRaw = nil
         rssiSmoothed = nil
+        podDistanceCm = nil
         ranging.stop()
         updateInRange()
         connect(peripheral) // pending reconnect, wakes us when back in range
