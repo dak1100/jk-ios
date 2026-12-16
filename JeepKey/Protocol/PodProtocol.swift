@@ -41,7 +41,7 @@ enum PodMessageID: UInt8 {
     case initialize = 0x0A
     case configureAndStart = 0x0B
     case stop = 0x0C
-    /// [0x40][slot][cmd][reason][phone_seq u32 LE] (8 B)
+    /// [0x40][slot][cmd][reason][phone_seq u32 LE][param] (9 B; param = run minutes for REMOTE_START)
     case cmdRequest = 0x40
     /// [0x42][slot][phone_seq u32 LE][r||s 64 B] (70 B)
     case cmdAuth = 0x42
@@ -105,7 +105,7 @@ enum PodCodes {
 }
 
 /// Bytes the phone signs for a command:
-/// "JKCMD1" | vehicle_id(8) | slot | cmd | reason | nonce(6) | pod_nonce(8) | phone_seq(4 LE)
+/// "JKCMD1" | vehicle_id(8) | slot | cmd | reason | nonce(6) | pod_nonce(8) | phone_seq(4 LE) | param
 struct CommandChallenge {
     let cmd: UInt8
     let reason: UInt8
@@ -123,13 +123,14 @@ struct CommandChallenge {
         vehicleID = Data(b[17..<25])
     }
 
-    func signedBytes(slot: UInt8, seq: UInt32) -> Data {
+    func signedBytes(slot: UInt8, seq: UInt32, param: UInt8) -> Data {
         var d = Data("JKCMD1".utf8)
         d.append(vehicleID)
         d.append(contentsOf: [slot, cmd, reason])
         d.append(nonce)
         d.append(podNonce)
         d.append(contentsOf: seq.littleEndianBytes)
+        d.append(param) // v0.4: run time (min) for REMOTE_START, else 0
         return d
     }
 }

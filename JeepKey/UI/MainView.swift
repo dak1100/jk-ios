@@ -29,6 +29,10 @@ struct MainView: View {
                     }
                     .buttonStyle(.bordered)
                     .disabled(!pod.inRange || pod.pendingCommand != nil)
+                    Stepper(value: $pod.remoteRunMinutes, in: 5...30, step: 5) {
+                        Text("Remote start run time: \(pod.remoteRunMinutes) min").lineLimit(1).minimumScaleFactor(0.7)
+                    }
+                    .padding(.horizontal, 4)
                     feedbackCard
                     if pod.enrolledSlot == nil {
                         Text("This phone isn't enrolled yet. Open Details and tap \"Enrol this phone\".")

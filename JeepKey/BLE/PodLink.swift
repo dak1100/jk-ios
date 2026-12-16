@@ -71,6 +71,14 @@ final class PodLink: NSObject, ObservableObject {
     /// Pod drops a 0x42 that arrives more than 1 s after its 0x41; give up waiting after this.
     static let commandTimeout: TimeInterval = 5.0
     private var pendingSeq: UInt32 = 0
+    private var pendingParam: UInt8 = 0
+    /// Remote start run time in minutes (app setting, default 10).
+    @Published var remoteRunMinutes: Int = {
+        let v = UserDefaults.standard.integer(forKey: "remoteRunMinutes")
+        return v == 0 ? 10 : v
+    }() {
+        didSet { UserDefaults.standard.set(remoteRunMinutes, forKey: "remoteRunMinutes") }
+    }
     private var pendingAt: Date?
 
     private override init() {
@@ -135,8 +143,11 @@ final class PodLink: NSObject, ObservableObject {
         pendingCommand = cmd
         pendingSeq = seq
         pendingAt = Date()
+        let param: UInt8 = cmd == .remoteStart ? UInt8(clamping: remoteRunMinutes) : 0
+        pendingParam = param
         var payload = Data([slot, cmd.rawValue, PodReason.appButton.rawValue])
         payload.append(contentsOf: seq.littleEndianBytes)
+        payload.append(param)
         commandStatus = "\(cmd.title): sent"
         lastCommand = cmd
         commandStep = 1
@@ -172,8 +183,10 @@ final class PodLink: NSObject, ObservableObject {
         }
         let slot = enrolledSlot ?? 0
         let seq: UInt32
+        var param: UInt8 = 0
         if let p = pendingCommand, p.rawValue == ch.cmd, ch.reason == PodReason.appButton.rawValue {
             seq = pendingSeq
+            param = pendingParam
             commandStep = 2
         } else if (ch.cmd == PodCommand.unlock.rawValue && ch.reason == PodReason.walkUp.rawValue)
                     || (ch.cmd == PodCommand.lock.rawValue && ch.reason == PodReason.walkAway.rawValue) {
@@ -193,7 +206,7 @@ final class PodLink: NSObject, ObservableObject {
         }
         do {
             let t0 = Date()
-            let sig = try CommandKey.sign(ch.signedBytes(slot: slot, seq: seq))
+            let sig = try CommandKey.sign(ch.signedBytes(slot: slot, seq: seq, param: param))
             var payload = Data([slot])
             payload.append(contentsOf: seq.littleEndianBytes)
             payload.append(sig)
