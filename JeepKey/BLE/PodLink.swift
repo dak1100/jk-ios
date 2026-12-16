@@ -43,8 +43,11 @@ final class PodLink: NSObject, ObservableObject {
     @Published private(set) var lastResultOK: Bool?
     /// Command waiting for the pod's challenge or result.
     @Published private(set) var pendingCommand: PodCommand?
-    /// Raw 0x0C0 STATUS bytes from 0x44.
+    /// Raw 0x44 bytes, and the decoded status.
     @Published private(set) var vehicleStatus: Data?
+    @Published private(set) var vehicle: VehicleStatus?
+    /// Set when a remote start's 0x43 "done" arrives; cleared when the engine is confirmed running or after 30 s.
+    @Published private(set) var awaitingEngine = false
     /// Slot the pod gave us at enrolment (nil = not enrolled yet).
     @Published private(set) var enrolledSlot: UInt8? =
         UserDefaults.standard.object(forKey: PodLink.slotKey).map { UInt8(truncatingIfNeeded: $0 as? Int ?? 0) }
@@ -236,6 +239,15 @@ final class PodLink: NSObject, ObservableObject {
         lastCommand = PodCommand(rawValue: data[1]) ?? lastCommand
         commandStep = 4
         lastResultOK = data[2] == 0
+        if data[1] == PodCommand.remoteStart.rawValue && data[2] == 0 && !(vehicle?.remoteRunning ?? false) {
+            awaitingEngine = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                guard let self, self.awaitingEngine else { return }
+                self.awaitingEngine = false
+                self.commandStatus = "Start accepted, but no running engine reported within 30 s"
+                UINotificationFeedbackGenerator().notificationOccurred(.warning)
+            }
+        }
         UINotificationFeedbackGenerator().notificationOccurred(data[2] == 0 ? .success : .error)
         addLog("Result \(text)")
     }
@@ -322,6 +334,16 @@ final class PodLink: NSObject, ObservableObject {
             handleEnrollResult(data)
         case .vehicleStatus:
             vehicleStatus = data.dropFirst()
+            let old = vehicle
+            vehicle = VehicleStatus(data)
+            if let v = vehicle, v != old {
+                addLog("Vehicle: ign \(v.ignitionText), F20 \(v.f20 ? 1 : 0), \(v.locked ? "locked" : "unlocked"), remote \(v.remoteText)")
+                if awaitingEngine && v.remoteRunning {
+                    awaitingEngine = false
+                    commandStatus = "Engine running (remote start, \(remoteRunMinutes) min)"
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                }
+            }
         case .iOSNotify:
             if data.count >= 3 {
                 let text = String(decoding: data.dropFirst(3), as: UTF8.self)

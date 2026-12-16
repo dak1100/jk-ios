@@ -33,7 +33,7 @@ enum PodMessageID: UInt8 {
     case cmdChallenge = 0x41
     /// [0x43][cmd][result][detail]
     case cmdResult = 0x43
-    /// [0x44][the four 0x0C0 STATUS bytes]
+    /// [0x44][ign][F20][locked][permit][remote] (6 B), on connect and on change
     case vehicleStatus = 0x44
     /// [0x4A][slot][result]
     case enrollResult = 0x4A
@@ -95,6 +95,7 @@ enum PodCodes {
         case 4: return "not yet"
         case 12: return "door open"
         case 13: return "door unknown"
+        case 14: return "not a remote start / taken over"
         case 0x81: return "emulator never challenged"
         case 0x82: return "no result from emulator"
         case 0x83: return "phone didn't sign within 1 s"
@@ -143,4 +144,43 @@ extension UInt32 {
 
 extension Data {
     var hex: String { map { String(format: "%02X", $0) }.joined(separator: " ") }
+}
+
+
+/// 0x44 VEHICLE_STATUS: [ign][F20][locked][permit][remote].
+struct VehicleStatus: Equatable {
+    let ign: UInt8      // 0x0A0 codes: 00 off, 01 key, 61 ACC, 81 run, A1 crank
+    let f20: Bool
+    let locked: Bool
+    let permit: Bool
+    let remote: UInt8   // 0 none, 1 remote start running, 2 taken over this drive
+
+    init?(_ msg: Data) {
+        let b = [UInt8](msg)
+        guard b.count >= 6, b[0] == PodMessageID.vehicleStatus.rawValue else { return nil }
+        ign = b[1]; f20 = b[2] != 0; locked = b[3] != 0; permit = b[4] != 0; remote = b[5]
+    }
+
+    var ignitionText: String {
+        switch ign {
+        case 0x00: return "Off"
+        case 0x01: return "Key"
+        case 0x61: return "ACC"
+        case 0x81: return "Run"
+        case 0xA1: return "Cranking"
+        default: return String(format: "0x%02X", ign)
+        }
+    }
+
+    /// Engine running on a remote start (the real confirmation, not just the 0x43 "done").
+    var remoteRunning: Bool { ign == 0x81 && f20 && remote == 1 }
+
+    var remoteText: String {
+        switch remote {
+        case 0: return "No"
+        case 1: return "Remote start running"
+        case 2: return "Taken over"
+        default: return "code \(remote)"
+        }
+    }
 }

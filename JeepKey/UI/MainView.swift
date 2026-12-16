@@ -13,6 +13,7 @@ struct MainView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     statusCard
+                    if let v = pod.vehicle { vehicleCard(v) }
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
                               spacing: 12) {
                         bigButton(.lock, "lock.fill", .blue)
@@ -153,13 +154,35 @@ struct MainView: View {
                         .foregroundColor(pod.lastResultOK == false ? .red : .primary)
                 }
                 if cmd == .remoteStart && pod.lastResultOK == true {
-                    Text("Remote start accepted. The engine should be running.")
-                        .font(.subheadline.weight(.semibold)).foregroundColor(.green)
+                    let running = pod.vehicle?.remoteRunning ?? false
+                    HStack(spacing: 8) {
+                        if running {
+                            Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
+                        } else if pod.awaitingEngine {
+                            ProgressView()
+                        } else {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+                        }
+                        Text(running ? "Engine running" : (pod.awaitingEngine ? "Waiting for engine to run" : "Engine not confirmed"))
+                            .font(.subheadline.weight(.semibold))
+                    }
                 }
             }
             .padding()
             .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
         }
+    }
+
+    private func vehicleCard(_ v: VehicleStatus) -> some View {
+        HStack {
+            label("Ignition", v.ignitionText)
+            Spacer()
+            label("Doors", v.locked ? "Locked" : "Unlocked")
+            Spacer()
+            label("Remote", v.remote == 1 ? "Running" : (v.remote == 2 ? "Taken over" : "Off"))
+        }
+        .padding()
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
     }
 
     private func step(_ n: Int, _ text: String) -> some View {
