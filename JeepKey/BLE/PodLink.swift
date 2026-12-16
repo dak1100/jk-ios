@@ -94,6 +94,13 @@ final class PodLink: NSObject, ObservableObject {
         }
         ranging.onLog = { [weak self] line in self?.addLog(line) }
         ranging.onPacket = { [weak self] in self?.markPacket() }
+        ranging.onNeedsRestart = { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
+                guard let self, self.rxChar != nil else { return }
+                self.addLog("NI ended: redoing handshake")
+                self.restartRanging()
+            }
+        }
         startTimer()
     }
 
@@ -367,6 +374,32 @@ final class PodLink: NSObject, ObservableObject {
     private func tick() {
         if let p = peripheral, p.state == .connected { p.readRSSI() }
         updateInRange()
+        rangingWatchdog()
+    }
+
+    // MARK: NI watchdog
+    // The NI handshake (0x0A -> 0x01 -> NISession -> 0x0B) can fail silently, e.g. if it ran
+    // before the link was encrypted, or iOS invalidated the session. While connected with no
+    // UWB distance (phone or pod) for a while, redo the handshake, backing off up to 60 s.
+    private var niKickAt: Date?
+    private var niBackoff: TimeInterval = 10
+
+    private func rangingWatchdog() {
+        guard rxChar != nil, state == .ready || state == .connected else {
+            niKickAt = nil; niBackoff = 10; return
+        }
+        let lastRange = [ranging.lastUpdate, podRangeAt].compactMap { $0 }.max()
+        let now = Date()
+        if let r = lastRange, now.timeIntervalSince(r) < 5 {
+            niBackoff = 10; niKickAt = nil; return
+        }
+        if niKickAt == nil { niKickAt = now; return } // start the clock
+        if now.timeIntervalSince(niKickAt!) >= niBackoff {
+            addLog("No UWB distance for \(Int(niBackoff)) s: restarting NI handshake")
+            niKickAt = now
+            niBackoff = min(niBackoff * 2, 60)
+            restartRanging()
+        }
     }
 
     /// Buttons work whenever the BLE link is connected (Alan, 2026-12-16): no RSSI or

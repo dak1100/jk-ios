@@ -13,6 +13,8 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
     var onShareableConfig: ((Data) -> Void)?
     var onLog: ((String) -> Void)?
     var onPacket: (() -> Void)?
+    /// Called when the session needs the 0x0A handshake again.
+    var onNeedsRestart: (() -> Void)?
 
     private var session: NISession?
     private let logger = Logger(subsystem: "JeepKey", category: "ni")
@@ -48,6 +50,7 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
     func podSaysStopped() { setStatus("Pod stopped UWB"); distance = nil }
 
     func stop() {
+        session?.delegate = nil // our own invalidate must not trigger onNeedsRestart
         session?.invalidate()
         session = nil
         distance = nil
@@ -85,11 +88,13 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
 
     func sessionSuspensionEnded(_ session: NISession) {
         setStatus("Resumed; restart needed")
+        onNeedsRestart?()
     }
 
     func session(_ session: NISession, didInvalidateWith error: Error) {
         self.session = nil
         distance = nil
         setStatus("Invalidated: \(error.localizedDescription)")
+        onNeedsRestart?()
     }
 }
