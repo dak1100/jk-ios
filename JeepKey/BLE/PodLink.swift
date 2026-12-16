@@ -151,6 +151,8 @@ final class PodLink: NSObject, ObservableObject {
         central = nil
         peripheral = nil
         rxChar = nil
+        podSessionMaybeRunning = false
+        stopRequestedAt = nil
         ranging.stop()
         state = .setup
     }
@@ -172,8 +174,36 @@ final class PodLink: NSObject, ObservableObject {
         addLog("Forgot pod. Tap Set up pod to pair again.")
     }
 
+    /// True from our 0x0B until the pod reports a stop (0x03) or the link drops: the pod may
+    /// have a UWB session running. Pod fw (RC1) starts a second session on top of a running
+    /// one if it gets 0x0A then 0x0B again, and UWB then hangs for good.
+    private var podSessionMaybeRunning = false
+    /// Set by didConnect: this link is fresh, so the pod has no UWB session yet.
+    private var connectedHere = false
+    /// We sent 0x0C and wait for its 0x03 (so that 0x03 isn't treated as unsolicited).
+    private var stopRequestedAt: Date?
+    /// Backoff for recoveries after an unsolicited 0x03 (A4): 5, 15, 30, then 60 s.
+    private var recoverStep = 0
+    private var recoverPending = false
+
+    /// The one redo path (A1): 0x0C stop first if the pod may be ranging, wait up to 1 s
+    /// for its 0x03, then a new NISession via 0x0A.
     func restartRanging() {
         ranging.reset()
+        guard podSessionMaybeRunning else { sendInit(); return }
+        let asked = Date()
+        stopRequestedAt = asked
+        send(.stop)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.stopRequestedAt == asked, self.rxChar != nil else { return }
+            self.addLog("No 0x03 within 1 s of 0x0C; sending 0x0A anyway")
+            self.stopRequestedAt = nil
+            self.podSessionMaybeRunning = false
+            self.sendInit()
+        }
+    }
+
+    private func sendInit() {
         send(.initialize)
         // The pod always answers 0x0A with 0x01. If nothing comes back, the link is a
         // zombie (pod rebooted or stuck): drop it and reconnect instead of waiting.
@@ -399,12 +429,28 @@ final class PodLink: NSObject, ObservableObject {
         }
     }
 
+    private func scheduleRecover(reason: String) {
+        guard !recoverPending else { return }
+        let delays: [TimeInterval] = [5, 15, 30, 60]
+        let delay = delays[min(recoverStep, delays.count - 1)]
+        recoverStep += 1
+        recoverPending = true
+        addLog("Pod stopped UWB (\(reason)): new handshake in \(Int(delay)) s")
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.recoverPending = false
+            guard self.rxChar != nil else { return }
+            self.restartRanging()
+        }
+    }
+
     func send(_ id: PodMessageID, payload: Data = Data()) {
         guard let p = peripheral, let rx = rxChar else {
             addLog("Can't send \(id): not connected")
             return
         }
         if id == .initialize { handshakeStartedAt = Date() }
+        if id == .configureAndStart { podSessionMaybeRunning = true }
         var msg = Data([id.rawValue])
         msg.append(payload)
         p.writeValue(msg, for: rx, type: .withResponse)
@@ -425,17 +471,28 @@ final class PodLink: NSObject, ObservableObject {
             guard let p = peripheral else { return }
             shareableSentAfterConfig = false
             ranging.start(accessoryData: data.dropFirst(), peerID: p.identifier)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-                guard let self, !self.shareableSentAfterConfig, self.rxChar != nil else { return }
-                self.addLog("NI made no shareable config 5 s after 0x01: retrying session")
-                self.ranging.reset()
-                self.ranging.start(accessoryData: data.dropFirst(), peerID: p.identifier)
+            // A3: retry at 15 s and only in the foreground; in background iOS may still be preparing it.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+                guard let self, !self.shareableSentAfterConfig, self.rxChar != nil,
+                      UIApplication.shared.applicationState == .active else { return }
+                self.addLog("NI made no shareable config 15 s after 0x01: redoing handshake")
+                self.restartRanging()
             }
         case .accessoryUwbDidStart:
             handshakeStartedAt = nil
+            recoverStep = 0
             ranging.podSaysStarted()
         case .accessoryUwbDidStop:
+            podSessionMaybeRunning = false
             ranging.podSaysStopped()
+            if stopRequestedAt != nil {
+                // Answer to our own 0x0C: carry on with the redo.
+                stopRequestedAt = nil
+                sendInit()
+            } else {
+                // A4: the pod ended UWB by itself. The notification also wakes us in background.
+                scheduleRecover(reason: data.count > 1 ? "reason \(data[1])" : "no reason")
+            }
         case .podRange:
             guard data.count >= 5 else { return }
             let cm = Int(data[1]) | (Int(data[2]) << 8)
@@ -578,6 +635,7 @@ extension PodLink: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         if central.isScanning { central.stopScan() }
+        connectedHere = true
         state = .connected
         markPacket()
         addLog("Connected")
@@ -594,6 +652,8 @@ extension PodLink: CBCentralManagerDelegate {
         addLog("Disconnected: \(error?.localizedDescription ?? "normal")")
         state = .lost
         rxChar = nil
+        podSessionMaybeRunning = false // pod stops UWB on disconnect
+        stopRequestedAt = nil
         rssiRaw = nil
         rssiSmoothed = nil
         podDistanceCm = nil
@@ -639,7 +699,11 @@ extension PodLink: CBPeripheralDelegate {
         if let error { addLog("Notify failed: \(error.localizedDescription)"); return }
         if c.uuid == PodUUID.qnisTx && c.isNotifying {
             addLog("Pod notifications on")
-            send(.initialize)
+            // A link we didn't open ourselves (restored by iOS, or already up at OS level)
+            // may have a pod UWB session running from before: stop it before 0x0A (A1).
+            if !connectedHere { podSessionMaybeRunning = true }
+            connectedHere = false
+            restartRanging()
         }
     }
 

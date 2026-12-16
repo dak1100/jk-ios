@@ -17,6 +17,8 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
     var onNeedsRestart: (() -> Void)?
 
     private var session: NISession?
+    /// Configuration the current session runs, for re-running after a suspension (A2).
+    private var config: NIConfiguration?
     private let logger = Logger(subsystem: "JeepKey", category: "ni")
 
     static var supported: Bool {
@@ -28,7 +30,10 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
             setStatus("This iPhone has no UWB")
             return
         }
-        let s = session ?? NISession()
+        // Always a fresh session: re-running a live one on a new 0x01 confuses iOS.
+        session?.delegate = nil
+        session?.invalidate()
+        let s = NISession()
         s.delegate = self
         session = s
         do {
@@ -40,6 +45,7 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
                 config = try NINearbyAccessoryConfiguration(data: Data(accessoryData))
             }
             s.run(config)
+            self.config = config
             setStatus(backgroundMode ? "Starting (background mode)" : "Starting (foreground only)")
         } catch {
             setStatus("Config rejected: \(error.localizedDescription)")
@@ -53,6 +59,7 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
         session?.delegate = nil // our own invalidate must not trigger onNeedsRestart
         session?.invalidate()
         session = nil
+        config = nil
         distance = nil
         setStatus("Stopped")
     }
@@ -86,13 +93,22 @@ final class RangingSession: NSObject, ObservableObject, NISessionDelegate {
 
     func sessionWasSuspended(_ session: NISession) { setStatus("Suspended by iOS") }
 
+    /// Apple: run the same configuration again on the same session. No new handshake,
+    /// so the pod's running UWB session carries on (A2).
     func sessionSuspensionEnded(_ session: NISession) {
-        setStatus("Resumed; restart needed")
-        onNeedsRestart?()
+        guard session === self.session, let config else {
+            setStatus("Resumed; restart needed")
+            onNeedsRestart?()
+            return
+        }
+        session.run(config)
+        setStatus("Resumed by iOS: same configuration re-run")
     }
 
     func session(_ session: NISession, didInvalidateWith error: Error) {
+        guard session === self.session else { return }
         self.session = nil
+        config = nil
         distance = nil
         setStatus("Invalidated: \(error.localizedDescription)")
         onNeedsRestart?()
