@@ -369,15 +369,10 @@ final class PodLink: NSObject, ObservableObject {
         updateInRange()
     }
 
+    /// Buttons work whenever the BLE link is connected (Alan, 2026-12-16): no RSSI or
+    /// staleness gate. Signal strength is still shown on the status card.
     private func updateInRange() {
-        let fresh = lastPacket.map { Date().timeIntervalSince($0) < Self.staleAfter } ?? false
-        let linkUp = state == .ready || state == .connected
-        var next = inRange
-        if !linkUp || !fresh {
-            next = false
-        } else if let r = rssiSmoothed {
-            if inRange { next = r > Self.rssiDisable } else { next = r > Self.rssiEnable }
-        }
+        let next = state == .ready || state == .connected
         if next != inRange { inRange = next }
     }
 
