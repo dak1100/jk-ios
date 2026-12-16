@@ -75,6 +75,7 @@ final class PodLink: NSObject, ObservableObject {
     static let commandTimeout: TimeInterval = 5.0
     private var pendingSeq: UInt32 = 0
     private var pendingParam: UInt8 = 0
+    private var shareableSentAfterConfig = true
     /// Last QNIS notification from the pod (RSSI reads don't count).
     private var lastNotifyAt: Date?
     /// Remote start run time in minutes (app setting, default 10).
@@ -92,6 +93,7 @@ final class PodLink: NSObject, ObservableObject {
             delegate: self, queue: .main,
             options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID])
         ranging.onShareableConfig = { [weak self] data in
+            self?.shareableSentAfterConfig = true
             self?.send(.configureAndStart, payload: data)
         }
         ranging.onLog = { [weak self] line in self?.addLog(line) }
@@ -136,7 +138,8 @@ final class PodLink: NSObject, ObservableObject {
         switch p.state {
         case .connected:
             let quiet = lastNotifyAt.map { Date().timeIntervalSince($0) > 5 } ?? true
-            if quiet { addLog("Foreground: link quiet, checking pod"); restartRanging() }
+            let inHandshake = handshakeStartedAt.map { Date().timeIntervalSince($0) < 30 } ?? false
+            if quiet && !inHandshake { addLog("Foreground: link quiet, checking pod"); restartRanging() }
         case .connecting:
             addLog("Foreground: reconnect pending, retrying")
             central.cancelPeripheralConnection(p)
@@ -310,6 +313,12 @@ final class PodLink: NSObject, ObservableObject {
             connect(known)
             return
         }
+        if let up = central.retrieveConnectedPeripherals(withServices: [PodUUID.qnisService]).first {
+            addLog("Pod already connected at OS level; attaching")
+            UserDefaults.standard.set(up.identifier.uuidString, forKey: Self.savedPodKey)
+            connect(up)
+            return
+        }
         state = .scanning
         addLog("Scanning for pod")
         central.scanForPeripherals(withServices: [PodUUID.qnisService], options: nil)
@@ -339,6 +348,7 @@ final class PodLink: NSObject, ObservableObject {
             addLog("Can't send \(id): not connected")
             return
         }
+        if id == .initialize { handshakeStartedAt = Date() }
         var msg = Data([id.rawValue])
         msg.append(payload)
         p.writeValue(msg, for: rx, type: .withResponse)
@@ -357,8 +367,16 @@ final class PodLink: NSObject, ObservableObject {
         switch id {
         case .accessoryConfigurationData:
             guard let p = peripheral else { return }
+            shareableSentAfterConfig = false
             ranging.start(accessoryData: data.dropFirst(), peerID: p.identifier)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+                guard let self, !self.shareableSentAfterConfig, self.rxChar != nil else { return }
+                self.addLog("NI made no shareable config 5 s after 0x01: retrying session")
+                self.ranging.reset()
+                self.ranging.start(accessoryData: data.dropFirst(), peerID: p.identifier)
+            }
         case .accessoryUwbDidStart:
+            handshakeStartedAt = nil
             ranging.podSaysStarted()
         case .accessoryUwbDidStop:
             ranging.podSaysStopped()
@@ -420,22 +438,28 @@ final class PodLink: NSObject, ObservableObject {
     // before the link was encrypted, or iOS invalidated the session. While connected with no
     // UWB distance (phone or pod) for a while, redo the handshake, backing off up to 60 s.
     private var niKickAt: Date?
-    private var niBackoff: TimeInterval = 10
+    private var niBackoff: TimeInterval = 30
+    /// Set on 0x0A, cleared when the pod confirms UWB start (0x02). A restart
+    /// inside this window would tear down a session that is still coming up
+    /// (after a reconnect iOS takes ~9 s to start ranging).
+    private var handshakeStartedAt: Date?
 
     private func rangingWatchdog() {
-        guard rxChar != nil, state == .ready || state == .connected else {
-            niKickAt = nil; niBackoff = 10; return
+        guard rxChar != nil, state == .ready || state == .connected,
+              UIApplication.shared.applicationState == .active else {
+            niKickAt = nil; niBackoff = 30; return
         }
+        if let h = handshakeStartedAt, Date().timeIntervalSince(h) < 30 { return }
         let lastRange = [ranging.lastUpdate, podRangeAt].compactMap { $0 }.max()
         let now = Date()
         if let r = lastRange, now.timeIntervalSince(r) < 5 {
-            niBackoff = 10; niKickAt = nil; return
+            niBackoff = 30; niKickAt = nil; return
         }
         if niKickAt == nil { niKickAt = now; return } // start the clock
         if now.timeIntervalSince(niKickAt!) >= niBackoff {
             addLog("No UWB distance for \(Int(niBackoff)) s: restarting NI handshake")
             niKickAt = now
-            niBackoff = min(niBackoff * 2, 60)
+            niBackoff = min(niBackoff * 2, 120)
             restartRanging()
         }
     }
