@@ -120,7 +120,7 @@ final class PodLink: NSObject, ObservableObject {
             self?.send(.configureAndStart, payload: data)
         }
         ranging.onLog = { [weak self] line in self?.addLog(line) }
-        ranging.onPacket = { [weak self] in self?.markPacket() }
+        ranging.onPacket = { [weak self] in self?.hbNI += 1; self?.markPacket() }
         ranging.onNeedsRestart = { [weak self] in
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 guard let self, self.rxChar != nil else { return }
@@ -180,6 +180,14 @@ final class PodLink: NSObject, ObservableObject {
     private var podSessionMaybeRunning = false
     /// Set by didConnect: this link is fresh, so the pod has no UWB session yet.
     private var connectedHere = false
+    /// One connection = one setup pass. iOS sometimes reports didConnect / notify-on twice
+    /// for one link (seen with v0.5.1 after a restore), which ran two handshakes at once.
+    private var linkSetUp = false
+    private var notifyHandled = false
+    // Heartbeat counters (logged every 10 s while connected) to see what still arrives.
+    private var hbNotify = 0, hbRange = 0, hbRssi = 0, hbNI = 0
+    private var hbAt = Date()
+    private var quietKickAt: Date?
     /// We sent 0x0C and wait for its 0x03 (so that 0x03 isn't treated as unsolicited).
     private var stopRequestedAt: Date?
     /// Backoff for recoveries after an unsolicited 0x03 (A4): 5, 15, 30, then 60 s.
@@ -228,7 +236,10 @@ final class PodLink: NSObject, ObservableObject {
         case .connecting:
             addLog("Foreground: reconnect pending, retrying")
             central.cancelPeripheralConnection(p)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connect(p) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.peripheral === p, p.state == .disconnected else { return }
+                self.connect(p)
+            }
         default:
             connect(p)
         }
@@ -411,6 +422,9 @@ final class PodLink: NSObject, ObservableObject {
 
     private func connect(_ p: CBPeripheral) {
         guard let central else { return }
+        if peripheral === p && (p.state == .connecting || p.state == .connected) && state != .lost {
+            return // already in hand: a second connect() makes iOS report didConnect twice
+        }
         peripheral = p
         p.delegate = self
         podName = p.name
@@ -458,6 +472,7 @@ final class PodLink: NSObject, ObservableObject {
     }
 
     private func handleMessage(_ data: Data) {
+        hbNotify += 1
         markPacket()
         lastNotifyAt = Date()
         guard let first = data.first else { return }
@@ -501,6 +516,7 @@ final class PodLink: NSObject, ObservableObject {
             podRssi = Int(Int8(bitPattern: data[3]))
             podRangeAt = Date()
             podRangeCount += 1
+            hbRange += 1
             if podRangeCount == 1 { addLog("First pod range (0x30): \(cm) cm, seq \(data[4])") }
         case .cmdChallenge:
             handleChallenge(data)
@@ -544,6 +560,39 @@ final class PodLink: NSObject, ObservableObject {
         if let p = peripheral, p.state == .connected { p.readRSSI() }
         updateInRange()
         rangingWatchdog()
+        quietWatchdog()
+        heartbeat()
+    }
+
+    private func heartbeat() {
+        let now = Date()
+        guard now.timeIntervalSince(hbAt) >= 10 else { return }
+        hbAt = now
+        guard let p = peripheral, p.state == .connected else { return }
+        let app: String
+        switch UIApplication.shared.applicationState {
+        case .active: app = "fg"
+        case .inactive: app = "inactive"
+        default: app = "bg"
+        }
+        addLog("hb \(app): notify \(hbNotify), 0x30 \(hbRange), rssi \(hbRssi), NI \(hbNI), \(ranging.status)")
+        hbNotify = 0; hbRange = 0; hbRssi = 0; hbNI = 0
+    }
+
+    /// Connected and in the foreground, but nothing at all from the pod for 10 s (the pod
+    /// sends 0x30 at ~2 Hz while ranging): redo the handshake. If the pod doesn't answer,
+    /// the zombie check in sendInit() drops the link and reconnects.
+    private func quietWatchdog() {
+        guard let p = peripheral, p.state == .connected, rxChar != nil,
+              UIApplication.shared.applicationState == .active,
+              stopRequestedAt == nil else { return }
+        if let h = handshakeStartedAt, Date().timeIntervalSince(h) < 15 { return }
+        let quietFor = lastNotifyAt.map { Date().timeIntervalSince($0) } ?? .infinity
+        guard quietFor >= 10 else { return }
+        if let k = quietKickAt, Date().timeIntervalSince(k) < 20 { return }
+        quietKickAt = Date()
+        addLog("Nothing from pod for \(quietFor.isFinite ? "\(Int(quietFor)) s" : "ever"): redoing handshake")
+        restartRanging()
     }
 
     // MARK: NI watchdog
@@ -608,6 +657,8 @@ extension PodLink: CBCentralManagerDelegate {
         case .poweredOn:
             if let p = peripheral, p.state == .connected {
                 state = .connected
+                linkSetUp = true
+                notifyHandled = false
                 p.discoverServices([PodUUID.qnisService, PodUUID.anisService])
             } else {
                 startScanOrReconnect()
@@ -635,6 +686,12 @@ extension PodLink: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         if central.isScanning { central.stopScan() }
+        if linkSetUp && peripheral === self.peripheral {
+            addLog("Duplicate didConnect ignored")
+            return
+        }
+        linkSetUp = true
+        notifyHandled = false
         connectedHere = true
         state = .connected
         markPacket()
@@ -653,6 +710,8 @@ extension PodLink: CBCentralManagerDelegate {
         state = .lost
         rxChar = nil
         podSessionMaybeRunning = false // pod stops UWB on disconnect
+        linkSetUp = false
+        notifyHandled = false
         stopRequestedAt = nil
         rssiRaw = nil
         rssiSmoothed = nil
@@ -698,6 +757,8 @@ extension PodLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor c: CBCharacteristic, error: Error?) {
         if let error { addLog("Notify failed: \(error.localizedDescription)"); return }
         if c.uuid == PodUUID.qnisTx && c.isNotifying {
+            if notifyHandled { addLog("Duplicate notify-on ignored"); return }
+            notifyHandled = true
             addLog("Pod notifications on")
             // A link we didn't open ourselves (restored by iOS, or already up at OS level)
             // may have a pod UWB session running from before: stop it before 0x0A (A1).
@@ -727,6 +788,7 @@ extension PodLink: CBPeripheralDelegate {
         guard error == nil else { return }
         let r = RSSI.intValue
         guard r < 0 else { return } // 127 = unavailable
+        hbRssi += 1
         markPacket()
         rssiRaw = r
         // ~2 s smoothing at 2 Hz reads

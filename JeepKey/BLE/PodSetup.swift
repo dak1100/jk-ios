@@ -131,6 +131,13 @@ final class PodSetup: NSObject, ObservableObject {
             if let id = event.accessory?.bluetoothIdentifier ?? ourPod(session) {
                 pickedID = id
                 onLog?("ASK: pod added \(id.uuidString.prefix(8))")
+                // v0.5.1: after a migration no pickerDidDismiss came, so the app never
+                // connected until relaunched. Finish anyway after 3 s.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    guard let self, self.phase == .picking, let id = self.pickedID else { return }
+                    self.onLog?("ASK: no picker-dismiss event; continuing")
+                    self.finish(id)
+                }
             }
         case .pickerDidDismiss:
             if let id = pickedID ?? ourPod(session) {
