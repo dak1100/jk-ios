@@ -1,0 +1,171 @@
+import SwiftUI
+
+/// Main screen: Bluetooth link status, four large command buttons, and
+/// step-by-step feedback for the last command (sent -> pod received -> signed -> result).
+struct MainView: View {
+    @EnvironmentObject var pod: PodLink
+    @ObservedObject private var ranging = PodLink.shared.ranging
+    @State private var now = Date()
+    private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 16) {
+                    statusCard
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                              spacing: 12) {
+                        bigButton(.lock, "lock.fill", .blue)
+                        bigButton(.unlock, "lock.open.fill", .blue)
+                        bigButton(.remoteStart, "power", .green)
+                        bigButton(.stop, "stop.fill", .red)
+                    }
+                    Button {
+                        pod.sendCommand(.startPermit)
+                    } label: {
+                        Label("Start permit (bench)", systemImage: "key.fill")
+                            .font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+                            .frame(maxWidth: .infinity, minHeight: 50)
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!pod.inRange || pod.pendingCommand != nil)
+                    feedbackCard
+                    if pod.enrolledSlot == nil {
+                        Text("This phone isn't enrolled yet. Open Details and tap \"Enrol this phone\".")
+                            .font(.footnote).foregroundColor(.orange).multilineTextAlignment(.center)
+                    }
+                }
+                .padding()
+            }
+            .navigationTitle("Jeep Key")
+            .toolbar {
+                NavigationLink("Details") { MonitorView() }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .onReceive(clock) { now = $0 }
+    }
+
+    // MARK: Status
+
+    private var linkUp: Bool { pod.state == .ready || pod.state == .connected }
+    private var stale: Bool {
+        guard let t = pod.lastPacket else { return true }
+        return now.timeIntervalSince(t) >= PodLink.staleAfter
+    }
+
+    private var statusText: String {
+        if linkUp && stale { return "Signal lost" }
+        if linkUp && pod.inRange { return "Connected" }
+        if linkUp { return "Connected, weak signal" }
+        return pod.state.rawValue
+    }
+
+    private var statusColor: Color {
+        if linkUp && !stale && pod.inRange { return .green }
+        if linkUp && !stale { return .orange }
+        if pod.state == .scanning || pod.state == .connecting { return .yellow }
+        return .red
+    }
+
+    private var statusCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Circle().fill(statusColor).frame(width: 16, height: 16)
+                Text(statusText).font(.title3.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.7)
+                Spacer()
+                Image(systemName: "dot.radiowaves.left.and.right").foregroundColor(statusColor)
+            }
+            HStack {
+                label("Signal", pod.rssiSmoothed.map { "\(Int($0.rounded())) dBm" } ?? "—")
+                Spacer()
+                label("Distance", distanceText)
+                Spacer()
+                label("Last heard", pod.lastPacket.map { String(format: "%.0f s", now.timeIntervalSince($0)) } ?? "—")
+            }
+        }
+        .padding()
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
+    }
+
+    private var distanceText: String {
+        if let cm = pod.podDistanceCm, let t = pod.podRangeAt, now.timeIntervalSince(t) < PodLink.staleAfter {
+            return String(format: "%.1f m", Double(cm) / 100)
+        }
+        if let d = ranging.distance, let t = ranging.lastUpdate, now.timeIntervalSince(t) < PodLink.staleAfter {
+            return String(format: "%.1f m", d)
+        }
+        return "—"
+    }
+
+    private func label(_ k: String, _ v: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(k).font(.caption).foregroundColor(.secondary)
+            Text(v).font(.body.monospacedDigit()).lineLimit(1)
+        }
+    }
+
+    // MARK: Buttons
+
+    private func bigButton(_ cmd: PodCommand, _ icon: String, _ tint: Color) -> some View {
+        Button {
+            pod.sendCommand(cmd)
+        } label: {
+            VStack(spacing: 8) {
+                Image(systemName: icon).font(.system(size: 34, weight: .semibold))
+                Text(cmd.title)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+            }
+            .frame(maxWidth: .infinity, minHeight: 110)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(tint)
+        .disabled(!pod.inRange || pod.pendingCommand != nil)
+    }
+
+    // MARK: Feedback
+
+    @ViewBuilder private var feedbackCard: some View {
+        if let cmd = pod.lastCommand {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(cmd.title).font(.headline)
+                    Spacer()
+                    if let ok = pod.lastResultOK {
+                        Image(systemName: ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .font(.title2).foregroundColor(ok ? .green : .red)
+                    } else {
+                        ProgressView()
+                    }
+                }
+                step(1, "Sent to Jeep")
+                step(2, "Jeep received it")
+                step(3, "Signed by this phone")
+                step(4, "Jeep answered")
+                if let s = pod.commandStatus {
+                    Text(s).font(.subheadline)
+                        .foregroundColor(pod.lastResultOK == false ? .red : .primary)
+                }
+                if cmd == .remoteStart && pod.lastResultOK == true {
+                    Text("Remote start accepted. The engine should be running.")
+                        .font(.subheadline.weight(.semibold)).foregroundColor(.green)
+                }
+            }
+            .padding()
+            .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
+        }
+    }
+
+    private func step(_ n: Int, _ text: String) -> some View {
+        let done = pod.commandStep >= n
+        let failedHere = pod.lastResultOK == false && pod.commandStep == n - 1
+        return HStack(spacing: 8) {
+            Image(systemName: done ? "checkmark.circle.fill" : (failedHere ? "xmark.circle" : "circle"))
+                .foregroundColor(done ? .green : (failedHere ? .red : .secondary))
+            Text(text).foregroundColor(done ? .primary : .secondary)
+        }
+        .font(.subheadline)
+    }
+}

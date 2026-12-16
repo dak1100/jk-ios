@@ -1,7 +1,6 @@
 import SwiftUI
 
-/// Connection monitor: link state, signal, UWB distance and the three
-/// command buttons (greyed whenever the pod is out of range).
+/// Details screen: link, signal, UWB, phone key, log. Commands are on MainView.
 struct MonitorView: View {
     @EnvironmentObject var pod: PodLink
     @ObservedObject private var ranging = PodLink.shared.ranging
@@ -9,8 +8,7 @@ struct MonitorView: View {
     private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
-        NavigationView {
-            List {
+        List {
                 Section("Link") {
                     row("State", linkText, color: linkColor)
                     row("Pod", pod.podName ?? "—")
@@ -29,33 +27,14 @@ struct MonitorView: View {
                     row("Key", CommandKey.fingerprint())
                     row("Enrolled", pod.enrolledSlot.map { "slot \($0)" } ?? "no")
                     Button("Enrol this phone") { pod.enroll() }
-                        .disabled(!(pod.state == .ready || pod.state == .connected))
+                        .disabled(pod.state != .ready)
                     if pod.enrolledSlot != nil {
                         Button("Forget enrolment on phone", role: .destructive) { pod.forgetEnrolment() }
                     }
                 }
-                Section {
-                    HStack(spacing: 8) {
-                        command(.lock, "lock.fill")
-                        command(.unlock, "lock.open.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    HStack(spacing: 8) {
-                        command(.remoteStart, "power")
-                        command(.stop, "stop.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    if let s = pod.commandStatus {
-                        Text(s).font(.footnote)
-                    }
-                    if let v = pod.vehicleStatus {
-                        row("Vehicle status", v.hex)
-                    }
-                    if !pod.inRange {
-                        Text(pod.state == .ready || pod.state == .connected ? "Out of range" : "Not connected")
-                            .font(.footnote).foregroundColor(.secondary)
-                    }
-                } header: { Text("Commands") }
+                if let v = pod.vehicleStatus {
+                    Section("Vehicle") { row("Status bytes", v.hex) }
+                }
                 Section("Log") {
                     ForEach(pod.log.prefix(60), id: \.self) { line in
                         Text(line).font(.system(.caption2, design: .monospaced))
@@ -63,8 +42,7 @@ struct MonitorView: View {
                     Button("Forget pod", role: .destructive) { pod.forgetPod() }
                 }
             }
-            .navigationTitle("Jeep Key")
-        }
+        .navigationTitle("Details")
         .onReceive(clock) { now = $0 }
     }
 
@@ -73,14 +51,6 @@ struct MonitorView: View {
         HStack { Text(k); Spacer(); Text(v).foregroundColor(color).monospacedDigit() }
     }
 
-    private func command(_ cmd: PodCommand, _ icon: String) -> some View {
-        Button {
-            pod.sendCommand(cmd)
-        } label: {
-            Label(cmd.title, systemImage: icon).frame(maxWidth: .infinity)
-        }
-        .disabled(!pod.inRange || pod.pendingCommand != nil)
-    }
 
     private var stale: Bool {
         guard let t = pod.lastPacket else { return true }

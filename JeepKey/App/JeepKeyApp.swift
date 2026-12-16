@@ -6,7 +6,7 @@ struct JeepKeyApp: App {
 
     var body: some Scene {
         WindowGroup {
-            MonitorView()
+            MainView()
                 .environmentObject(pod)
         }
     }

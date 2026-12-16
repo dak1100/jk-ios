@@ -1,6 +1,7 @@
 import Foundation
 import CoreBluetooth
 import os
+import UIKit
 
 /// Owns the Bluetooth link to the pod and the UWB ranging session.
 /// One pod per phone for now.
@@ -34,6 +35,12 @@ final class PodLink: NSObject, ObservableObject {
     @Published private(set) var podRangeCount = 0
     /// Last command outcome for the monitor screen.
     @Published private(set) var commandStatus: String?
+    /// Progress of the last command: 0 none, 1 sent, 2 pod received (challenge), 3 signed, 4 result.
+    @Published private(set) var commandStep = 0
+    /// Command the progress refers to.
+    @Published private(set) var lastCommand: PodCommand?
+    /// Outcome of the last command (nil while in progress).
+    @Published private(set) var lastResultOK: Bool?
     /// Command waiting for the pod's challenge or result.
     @Published private(set) var pendingCommand: PodCommand?
     /// Raw 0x0C0 STATUS bytes from 0x44.
@@ -131,6 +138,10 @@ final class PodLink: NSObject, ObservableObject {
         var payload = Data([slot, cmd.rawValue, PodReason.appButton.rawValue])
         payload.append(contentsOf: seq.littleEndianBytes)
         commandStatus = "\(cmd.title): sent"
+        lastCommand = cmd
+        commandStep = 1
+        lastResultOK = nil
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         send(.cmdRequest, payload: payload)
         armTimeout(seq: seq, title: cmd.title)
     }
@@ -139,6 +150,8 @@ final class PodLink: NSObject, ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.commandTimeout) { [weak self] in
             guard let self, self.pendingSeq == seq, self.pendingCommand != nil else { return }
             self.pendingCommand = nil
+            self.lastResultOK = false
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
             self.commandStatus = "\(title): no answer from pod"
             self.addLog("\(title) seq \(seq): no answer in \(Int(Self.commandTimeout)) s")
         }
@@ -161,6 +174,7 @@ final class PodLink: NSObject, ObservableObject {
         let seq: UInt32
         if let p = pendingCommand, p.rawValue == ch.cmd, ch.reason == PodReason.appButton.rawValue {
             seq = pendingSeq
+            commandStep = 2
         } else if (ch.cmd == PodCommand.unlock.rawValue && ch.reason == PodReason.walkUp.rawValue)
                     || (ch.cmd == PodCommand.lock.rawValue && ch.reason == PodReason.walkAway.rawValue) {
             // Hands-free walk-up unlock / walk-away lock: the only commands signed without a tap (P3).
@@ -168,6 +182,9 @@ final class PodLink: NSObject, ObservableObject {
             pendingCommand = PodCommand(rawValue: ch.cmd)
             pendingSeq = seq
             pendingAt = Date()
+            lastCommand = PodCommand(rawValue: ch.cmd)
+            commandStep = 2
+            lastResultOK = nil
             armTimeout(seq: seq, title: PodCommand(rawValue: ch.cmd)?.title ?? "Command")
             addLog("Pod asks hands-free \(PodCommand(rawValue: ch.cmd)?.title ?? "?")")
         } else {
@@ -183,11 +200,13 @@ final class PodLink: NSObject, ObservableObject {
             send(.cmdAuth, payload: payload)
             let ms = Int(Date().timeIntervalSince(t0) * 1000)
             addLog("Signed cmd \(ch.cmd) seq \(seq) in \(ms) ms, vid \(ch.vehicleID.hex)")
+            commandStep = 3
             commandStatus = "\(pendingCommand?.title ?? "Command"): signed, waiting for result"
         } catch {
             addLog("Sign failed: \(error)")
             commandStatus = "Sign failed: \(error)"
             pendingCommand = nil
+            lastResultOK = false
         }
     }
 
@@ -201,6 +220,10 @@ final class PodLink: NSObject, ObservableObject {
         }
         commandStatus = text
         pendingCommand = nil
+        lastCommand = PodCommand(rawValue: data[1]) ?? lastCommand
+        commandStep = 4
+        lastResultOK = data[2] == 0
+        UINotificationFeedbackGenerator().notificationOccurred(data[2] == 0 ? .success : .error)
         addLog("Result \(text)")
     }
 

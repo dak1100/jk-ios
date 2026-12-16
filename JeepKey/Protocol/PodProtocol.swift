@@ -95,6 +95,10 @@ enum PodCodes {
         case 4: return "not yet"
         case 12: return "door open"
         case 13: return "door unknown"
+        case 0x81: return "emulator never challenged"
+        case 0x82: return "no result from emulator"
+        case 0x83: return "phone didn't sign within 1 s"
+        case 0xFE: return "pod has no phone key (enrol first)"
         default: return "detail \(d)"
         }
     }
