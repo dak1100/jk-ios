@@ -295,6 +295,16 @@ final class PodLink: NSObject, ObservableObject {
         state = .connecting
         addLog("Connecting to \(p.name ?? p.identifier.uuidString)")
         central.connect(p, options: nil)
+        // Fallback: if the pending connect to the saved pod hasn't completed in 8 s,
+        // also scan for the pod's service (it may advertise under a new address).
+        let id = p.identifier
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
+            guard let self, self.central.state == .poweredOn,
+                  self.peripheral?.identifier == id, self.peripheral?.state != .connected,
+                  !self.central.isScanning else { return }
+            self.addLog("Still not connected after 8 s: scanning for any pod")
+            self.central.scanForPeripherals(withServices: [PodUUID.qnisService], options: nil)
+        }
     }
 
     func send(_ id: PodMessageID, payload: Data = Data()) {
@@ -445,13 +455,21 @@ extension PodLink: CBCentralManagerDelegate {
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral,
                         advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        addLog("Found \(peripheral.name ?? "pod") at \(RSSI) dBm")
+        addLog("Found \(peripheral.name ?? "pod") at \(RSSI) dBm, id \(peripheral.identifier.uuidString.prefix(8))")
         central.stopScan()
+        if let old = self.peripheral {
+            if old.state == .connected { return }
+            if old.identifier != peripheral.identifier {
+                addLog("Pod has a new identity; dropping the old pending connect")
+            }
+            central.cancelPeripheralConnection(old) // then connect to what we just saw
+        }
         UserDefaults.standard.set(peripheral.identifier.uuidString, forKey: Self.savedPodKey)
         connect(peripheral)
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        if central.isScanning { central.stopScan() }
         state = .connected
         markPacket()
         addLog("Connected")
