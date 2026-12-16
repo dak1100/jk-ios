@@ -6,7 +6,7 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "0.4.6"
+    MARKETING_VERSION: "0.5.2"
     CURRENT_PROJECT_VERSION: "1"
 targets:
   JeepKey:
@@ -32,3 +32,6 @@ targets:
         NSBluetoothAlwaysUsageDescription: "Jeep Key connects to your Jeep's key pod over Bluetooth to lock, unlock and start it."
         NSNearbyInteractionUsageDescription: "Jeep Key measures the distance to your Jeep so it can unlock when you walk up."
         UIBackgroundModes: [bluetooth-central, nearby-interaction]
+        # AccessorySetupKit (iOS 18+): on iOS 26+ only ASK-paired accessories relaunch the app (TN3115).
+        NSAccessorySetupKitSupports: [Bluetooth]
+        NSAccessorySetupBluetoothServices: ["2E938FD0-6A61-11ED-A1EB-0242AC120002"]
