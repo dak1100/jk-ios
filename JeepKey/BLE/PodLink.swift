@@ -11,6 +11,7 @@ final class PodLink: NSObject, ObservableObject {
     enum LinkState: String {
         case bluetoothOff = "Bluetooth off"
         case unauthorized = "Bluetooth not allowed"
+        case setup = "Pod not set up"
         case idle = "Idle"
         case scanning = "Scanning"
         case connecting = "Connecting"
@@ -53,6 +54,9 @@ final class PodLink: NSObject, ObservableObject {
         UserDefaults.standard.object(forKey: PodLink.slotKey).map { UInt8(truncatingIfNeeded: $0 as? Int ?? 0) }
 
     let ranging = RangingSession()
+    /// AccessorySetupKit pairing (iOS 18+). On iOS 26+ only ASK-paired accessories
+    /// get the app relaunched after a swipe-away or reboot.
+    let setup = PodSetup()
 
     // MARK: Tuning (bench/car to adjust)
     /// Buttons enable above this smoothed RSSI (dBm)...
@@ -64,6 +68,8 @@ final class PodLink: NSObject, ObservableObject {
 
     private let logger = Logger(subsystem: "JeepKey", category: "pod")
     private var central: CBCentralManager!
+    /// Restore ID only for the first central of a process (two managers with one ID would clash).
+    private var usedRestoreID = false
     private var peripheral: CBPeripheral?
     private var rxChar: CBCharacteristic?
     private var rssiTimer: Timer?
@@ -89,9 +95,26 @@ final class PodLink: NSObject, ObservableObject {
 
     private override init() {
         super.init()
-        central = CBCentralManager(
-            delegate: self, queue: .main,
-            options: [CBCentralManagerOptionRestoreIdentifierKey: Self.restoreID])
+        // Already set up through ASK (or iOS < 18): create the central at once, so a
+        // background relaunch by iOS restores the pending connect without waiting.
+        if PodSetup.isDone { makeCentral() }
+        setup.onLog = { [weak self] line in self?.addLog(line) }
+        setup.onPickerWillShow = { [weak self] in self?.dropCentral() }
+        setup.onReady = { [weak self] id in
+            guard let self else { return }
+            UserDefaults.standard.set(id.uuidString, forKey: Self.savedPodKey)
+            if self.central == nil { self.makeCentral() }
+            else if self.peripheral?.identifier != id { self.startScanOrReconnect() }
+        }
+        setup.onRemoved = { [weak self] in
+            guard let self else { return }
+            UserDefaults.standard.removeObject(forKey: Self.savedPodKey)
+            self.dropCentral()
+        }
+        let legacy = UserDefaults.standard.string(forKey: Self.savedPodKey).flatMap(UUID.init(uuidString:))
+        setup.start(legacyPodID: PodSetup.isDone ? nil : legacy)
+        if setup.phase == .unsupported, central == nil { makeCentral() }
+        if central == nil { state = .setup }
         ranging.onShareableConfig = { [weak self] data in
             self?.shareableSentAfterConfig = true
             self?.send(.configureAndStart, payload: data)
@@ -108,14 +131,45 @@ final class PodLink: NSObject, ObservableObject {
         startTimer()
     }
 
+    private func makeCentral() {
+        var opts: [String: Any] = [:]
+        if !usedRestoreID {
+            opts[CBCentralManagerOptionRestoreIdentifierKey] = Self.restoreID
+            usedRestoreID = true
+        } else {
+            addLog("New Bluetooth manager without restore ID; relaunch works again after the next app start")
+        }
+        central = CBCentralManager(delegate: self, queue: .main, options: opts)
+    }
+
+    /// ASK and plain CoreBluetooth are mutually exclusive: drop the central while the picker is up.
+    private func dropCentral() {
+        guard let c = central else { return }
+        if let p = peripheral { c.cancelPeripheralConnection(p) }
+        if c.isScanning { c.stopScan() }
+        c.delegate = nil
+        central = nil
+        peripheral = nil
+        rxChar = nil
+        ranging.stop()
+        state = .setup
+    }
+
     // MARK: Public actions
     func forgetPod() {
-        if let p = peripheral { central.cancelPeripheralConnection(p) }
+        if setup.phase == .unsupported {
+            if let p = peripheral { central.cancelPeripheralConnection(p) }
+            UserDefaults.standard.removeObject(forKey: Self.savedPodKey)
+            peripheral = nil
+            ranging.stop()
+            addLog("Forgot pod. Also remove it in iOS Settings > Bluetooth.")
+            startScanOrReconnect()
+            return
+        }
         UserDefaults.standard.removeObject(forKey: Self.savedPodKey)
-        peripheral = nil
-        ranging.stop()
-        addLog("Forgot pod. Also remove it in iOS Settings > Bluetooth.")
-        startScanOrReconnect()
+        dropCentral()
+        setup.removePod() // also removes the iOS Bluetooth pairing
+        addLog("Forgot pod. Tap Set up pod to pair again.")
     }
 
     func restartRanging() {
@@ -128,12 +182,13 @@ final class PodLink: NSObject, ObservableObject {
             guard let self, let p = self.peripheral, p.state == .connected else { return }
             if let rx = self.lastNotifyAt, rx > sentAt { return }
             self.addLog("Pod didn't answer init in 5 s: dropping the link and reconnecting")
-            self.central.cancelPeripheralConnection(p) // didDisconnect re-connects
+            self.central?.cancelPeripheralConnection(p) // didDisconnect re-connects
         }
     }
 
     /// Called when the app comes to the foreground.
     func appBecameActive() {
+        guard central != nil else { return } // pod not set up yet
         guard let p = peripheral else { startScanOrReconnect(); return }
         switch p.state {
         case .connected:
@@ -304,7 +359,7 @@ final class PodLink: NSObject, ObservableObject {
 
     // MARK: Internals
     private func startScanOrReconnect() {
-        guard central.state == .poweredOn else { return }
+        guard let central, central.state == .poweredOn else { return }
         if let idString = UserDefaults.standard.string(forKey: Self.savedPodKey),
            let id = UUID(uuidString: idString),
            let known = central.retrievePeripherals(withIdentifiers: [id]).first {
@@ -325,6 +380,7 @@ final class PodLink: NSObject, ObservableObject {
     }
 
     private func connect(_ p: CBPeripheral) {
+        guard let central else { return }
         peripheral = p
         p.delegate = self
         podName = p.name
@@ -335,11 +391,11 @@ final class PodLink: NSObject, ObservableObject {
         // also scan for the pod's service (it may advertise under a new address).
         let id = p.identifier
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in
-            guard let self, self.central.state == .poweredOn,
+            guard let self, let central = self.central, central.state == .poweredOn,
                   self.peripheral?.identifier == id, self.peripheral?.state != .connected,
-                  !self.central.isScanning else { return }
+                  !central.isScanning else { return }
             self.addLog("Still not connected after 8 s: scanning for any pod")
-            self.central.scanForPeripherals(withServices: [PodUUID.qnisService], options: nil)
+            central.scanForPeripherals(withServices: [PodUUID.qnisService], options: nil)
         }
     }
 

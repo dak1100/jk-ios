@@ -5,6 +5,7 @@ import SwiftUI
 struct MainView: View {
     @EnvironmentObject var pod: PodLink
     @ObservedObject private var ranging = PodLink.shared.ranging
+    @ObservedObject private var setup = PodLink.shared.setup
     @State private var now = Date()
     private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
@@ -12,6 +13,7 @@ struct MainView: View {
         NavigationView {
             ScrollView {
                 VStack(spacing: 16) {
+                    if showSetup { setupCard }
                     statusCard
                     if let v = pod.vehicle { vehicleCard(v) }
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
@@ -49,6 +51,46 @@ struct MainView: View {
         }
         .navigationViewStyle(.stack)
         .onReceive(clock) { now = $0 }
+    }
+
+    // MARK: Pod setup (AccessorySetupKit)
+
+    private var showSetup: Bool {
+        switch setup.phase {
+        case .needsSetup, .picking, .failed: return true
+        default: return false
+        }
+    }
+
+    private var setupCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Set up your key pod").font(.headline)
+            if setup.legacyPodID != nil {
+                Text("This phone is already paired with a pod. Move that pairing to Apple's accessory setup so iOS can reopen Jeep Key in the background, even after you swipe it away or restart the phone.")
+                    .font(.footnote).foregroundColor(.secondary)
+            } else {
+                Text("Make sure the pod is powered and near the phone, then pick it in the list iOS shows.")
+                    .font(.footnote).foregroundColor(.secondary)
+            }
+            if case .failed(let why) = setup.phase {
+                Text(why).font(.footnote).foregroundColor(.red)
+            }
+            Button {
+                setup.showPicker()
+            } label: {
+                Text(setup.legacyPodID != nil ? "Move existing pod" : "Set up pod")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 50)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(setup.phase == .picking)
+            if setup.legacyPodID != nil {
+                Button("Pair a pod from scratch instead") { setup.dropLegacy() }
+                    .font(.footnote)
+            }
+        }
+        .padding()
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14).fill(Color.orange.opacity(0.15)))
     }
 
     // MARK: Status
