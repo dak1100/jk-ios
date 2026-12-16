@@ -75,6 +75,8 @@ final class PodLink: NSObject, ObservableObject {
     static let commandTimeout: TimeInterval = 5.0
     private var pendingSeq: UInt32 = 0
     private var pendingParam: UInt8 = 0
+    /// Last QNIS notification from the pod (RSSI reads don't count).
+    private var lastNotifyAt: Date?
     /// Remote start run time in minutes (app setting, default 10).
     @Published var remoteRunMinutes: Int = {
         let v = UserDefaults.standard.integer(forKey: "remoteRunMinutes")
@@ -117,6 +119,31 @@ final class PodLink: NSObject, ObservableObject {
     func restartRanging() {
         ranging.reset()
         send(.initialize)
+        // The pod always answers 0x0A with 0x01. If nothing comes back, the link is a
+        // zombie (pod rebooted or stuck): drop it and reconnect instead of waiting.
+        let sentAt = Date()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self, let p = self.peripheral, p.state == .connected else { return }
+            if let rx = self.lastNotifyAt, rx > sentAt { return }
+            self.addLog("Pod didn't answer init in 5 s: dropping the link and reconnecting")
+            self.central.cancelPeripheralConnection(p) // didDisconnect re-connects
+        }
+    }
+
+    /// Called when the app comes to the foreground.
+    func appBecameActive() {
+        guard let p = peripheral else { startScanOrReconnect(); return }
+        switch p.state {
+        case .connected:
+            let quiet = lastNotifyAt.map { Date().timeIntervalSince($0) > 5 } ?? true
+            if quiet { addLog("Foreground: link quiet, checking pod"); restartRanging() }
+        case .connecting:
+            addLog("Foreground: reconnect pending, retrying")
+            central.cancelPeripheralConnection(p)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.connect(p) }
+        default:
+            connect(p)
+        }
     }
 
     // MARK: Enrolment and signed commands
@@ -320,6 +347,7 @@ final class PodLink: NSObject, ObservableObject {
 
     private func handleMessage(_ data: Data) {
         markPacket()
+        lastNotifyAt = Date()
         guard let first = data.first else { return }
         guard let id = PodMessageID(rawValue: first) else {
             addLog("<- unknown 0x\(String(format: "%02X", first)) (\(data.count) B)")
