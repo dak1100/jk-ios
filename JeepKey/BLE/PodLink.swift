@@ -452,6 +452,11 @@ extension PodLink: CBCentralManagerDelegate {
 // MARK: - CBPeripheralDelegate
 extension PodLink: CBPeripheralDelegate {
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        let found = (peripheral.services ?? []).map { $0.uuid.uuidString }
+        addLog("Services: \(found.joined(separator: ", "))")
+        if !(peripheral.services ?? []).contains(where: { $0.uuid == PodUUID.anisService }) {
+            addLog("No Apple NI service visible; enrol still allowed (pod checks bonding)")
+        }
         for s in peripheral.services ?? [] {
             if s.uuid == PodUUID.qnisService {
                 peripheral.discoverCharacteristics([PodUUID.qnisRx, PodUUID.qnisTx], for: s)

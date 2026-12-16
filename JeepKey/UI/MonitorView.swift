@@ -27,7 +27,7 @@ struct MonitorView: View {
                     row("Key", CommandKey.fingerprint())
                     row("Enrolled", pod.enrolledSlot.map { "slot \($0)" } ?? "no")
                     Button("Enrol this phone") { pod.enroll() }
-                        .disabled(pod.state != .ready)
+                        .disabled(!(pod.state == .ready || pod.state == .connected))
                     if pod.enrolledSlot != nil {
                         Button("Forget enrolment on phone", role: .destructive) { pod.forgetEnrolment() }
                     }
