@@ -30,6 +30,17 @@ final class PodLink: NSObject, ObservableObject {
     @Published private(set) var podDistanceCm: Int?
     @Published private(set) var podRssi: Int?
     @Published private(set) var podRangeAt: Date?
+    /// Number of 0x30 messages received since launch.
+    @Published private(set) var podRangeCount = 0
+    /// Last command outcome for the monitor screen.
+    @Published private(set) var commandStatus: String?
+    /// Command waiting for the pod's challenge or result.
+    @Published private(set) var pendingCommand: PodCommand?
+    /// Raw 0x0C0 STATUS bytes from 0x44.
+    @Published private(set) var vehicleStatus: Data?
+    /// Slot the pod gave us at enrolment (nil = not enrolled yet).
+    @Published private(set) var enrolledSlot: UInt8? =
+        UserDefaults.standard.object(forKey: PodLink.slotKey).map { UInt8(truncatingIfNeeded: $0 as? Int ?? 0) }
 
     let ranging = RangingSession()
 
@@ -48,6 +59,12 @@ final class PodLink: NSObject, ObservableObject {
     private var rssiTimer: Timer?
     private static let restoreID = "JeepKeyCentral"
     private static let savedPodKey = "savedPodIdentifier"
+    private static let slotKey = "enrolledSlot"
+    private static let seqKey = "phoneSeq"
+    /// Pod drops a 0x42 that arrives more than 1 s after its 0x41; give up waiting after this.
+    static let commandTimeout: TimeInterval = 5.0
+    private var pendingSeq: UInt32 = 0
+    private var pendingAt: Date?
 
     private override init() {
         super.init()
@@ -75,6 +92,129 @@ final class PodLink: NSObject, ObservableObject {
     func restartRanging() {
         ranging.reset()
         send(.initialize)
+    }
+
+    // MARK: Enrolment and signed commands
+
+    /// Bench first cut: sends 0x48 ENROLL_BEGIN with our public key. The pod takes
+    /// slot 0 while no phone is enrolled and answers 0x4A.
+    func enroll() {
+        do {
+            let pub = try CommandKey.publicKey()
+            addLog("Enrolling key \(CommandKey.fingerprint())")
+            send(.enrollBegin, payload: pub)
+            commandStatus = "Enrolment sent, waiting for pod"
+        } catch {
+            addLog("Key error: \(error)")
+            commandStatus = "Key error: \(error)"
+        }
+    }
+
+    /// Forget our slot locally (does not remove the key from the pod).
+    func forgetEnrolment() {
+        UserDefaults.standard.removeObject(forKey: Self.slotKey)
+        enrolledSlot = nil
+        addLog("Enrolment forgotten on phone")
+    }
+
+    /// App button: 0x40 CMD_REQUEST, reason 2. The pod answers 0x41, we sign, it answers 0x43.
+    func sendCommand(_ cmd: PodCommand) {
+        if let p = pendingCommand, let t = pendingAt, Date().timeIntervalSince(t) < Self.commandTimeout {
+            commandStatus = "Busy with \(p.title)"
+            return
+        }
+        let slot = enrolledSlot ?? 0
+        let seq = nextSeq()
+        pendingCommand = cmd
+        pendingSeq = seq
+        pendingAt = Date()
+        var payload = Data([slot, cmd.rawValue, PodReason.appButton.rawValue])
+        payload.append(contentsOf: seq.littleEndianBytes)
+        commandStatus = "\(cmd.title): sent"
+        send(.cmdRequest, payload: payload)
+        armTimeout(seq: seq, title: cmd.title)
+    }
+
+    private func armTimeout(seq: UInt32, title: String) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.commandTimeout) { [weak self] in
+            guard let self, self.pendingSeq == seq, self.pendingCommand != nil else { return }
+            self.pendingCommand = nil
+            self.commandStatus = "\(title): no answer from pod"
+            self.addLog("\(title) seq \(seq): no answer in \(Int(Self.commandTimeout)) s")
+        }
+    }
+
+    /// Persistent, strictly increasing sequence number (pod rejects anything not above the last one).
+    private func nextSeq() -> UInt32 {
+        let d = UserDefaults.standard
+        let next = UInt32(truncatingIfNeeded: d.integer(forKey: Self.seqKey) + 1)
+        d.set(Int(next), forKey: Self.seqKey)
+        return next
+    }
+
+    private func handleChallenge(_ data: Data) {
+        guard let ch = CommandChallenge(data) else {
+            addLog("Bad 0x41 (\(data.count) B): \(data.hex)")
+            return
+        }
+        let slot = enrolledSlot ?? 0
+        let seq: UInt32
+        if let p = pendingCommand, p.rawValue == ch.cmd, ch.reason == PodReason.appButton.rawValue {
+            seq = pendingSeq
+        } else if (ch.cmd == PodCommand.unlock.rawValue && ch.reason == PodReason.walkUp.rawValue)
+                    || (ch.cmd == PodCommand.lock.rawValue && ch.reason == PodReason.walkAway.rawValue) {
+            // Hands-free walk-up unlock / walk-away lock: the only commands signed without a tap (P3).
+            seq = nextSeq()
+            pendingCommand = PodCommand(rawValue: ch.cmd)
+            pendingSeq = seq
+            pendingAt = Date()
+            armTimeout(seq: seq, title: PodCommand(rawValue: ch.cmd)?.title ?? "Command")
+            addLog("Pod asks hands-free \(PodCommand(rawValue: ch.cmd)?.title ?? "?")")
+        } else {
+            addLog("Refused to sign cmd \(ch.cmd) reason \(ch.reason): not requested")
+            return
+        }
+        do {
+            let t0 = Date()
+            let sig = try CommandKey.sign(ch.signedBytes(slot: slot, seq: seq))
+            var payload = Data([slot])
+            payload.append(contentsOf: seq.littleEndianBytes)
+            payload.append(sig)
+            send(.cmdAuth, payload: payload)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            addLog("Signed cmd \(ch.cmd) seq \(seq) in \(ms) ms, vid \(ch.vehicleID.hex)")
+            commandStatus = "\(pendingCommand?.title ?? "Command"): signed, waiting for result"
+        } catch {
+            addLog("Sign failed: \(error)")
+            commandStatus = "Sign failed: \(error)"
+            pendingCommand = nil
+        }
+    }
+
+    private func handleResult(_ data: Data) {
+        guard data.count >= 4 else { addLog("Short 0x43: \(data.hex)"); return }
+        let cmd = PodCommand(rawValue: data[1])?.title ?? "cmd \(data[1])"
+        var text = "\(cmd): \(PodCodes.result(data[2]))"
+        if let d = PodCodes.detail(data[3]) { text += " (\(d))" }
+        if let t = pendingAt, pendingCommand != nil {
+            text += String(format: ", %.2f s", Date().timeIntervalSince(t))
+        }
+        commandStatus = text
+        pendingCommand = nil
+        addLog("Result \(text)")
+    }
+
+    private func handleEnrollResult(_ data: Data) {
+        guard data.count >= 3 else { addLog("Short 0x4A: \(data.hex)"); return }
+        let slot = data[1], result = data[2]
+        if result == 0 {
+            UserDefaults.standard.set(Int(slot), forKey: Self.slotKey)
+            enrolledSlot = slot
+            commandStatus = "Enrolled in slot \(slot)"
+        } else {
+            commandStatus = "Enrolment refused (code \(result))"
+        }
+        addLog(commandStatus ?? "")
     }
 
     // MARK: Internals
@@ -110,7 +250,7 @@ final class PodLink: NSObject, ObservableObject {
         var msg = Data([id.rawValue])
         msg.append(payload)
         p.writeValue(msg, for: rx, type: .withResponse)
-        addLog("-> \(id) (\(msg.count) B)")
+        addLog("-> \(id) (\(msg.count) B): \(msg.prefix(12).hex)\(msg.count > 12 ? " …" : "")")
     }
 
     private func handleMessage(_ data: Data) {
@@ -120,7 +260,7 @@ final class PodLink: NSObject, ObservableObject {
             addLog("<- unknown 0x\(String(format: "%02X", first)) (\(data.count) B)")
             return
         }
-        addLog("<- \(id) (\(data.count) B)")
+        if id != .podRange { addLog("<- \(id) (\(data.count) B)") }
         switch id {
         case .accessoryConfigurationData:
             guard let p = peripheral else { return }
@@ -136,6 +276,16 @@ final class PodLink: NSObject, ObservableObject {
             podDistanceCm = cm
             podRssi = Int(Int8(bitPattern: data[3]))
             podRangeAt = Date()
+            podRangeCount += 1
+            if podRangeCount == 1 { addLog("First pod range (0x30): \(cm) cm, seq \(data[4])") }
+        case .cmdChallenge:
+            handleChallenge(data)
+        case .cmdResult:
+            handleResult(data)
+        case .enrollResult:
+            handleEnrollResult(data)
+        case .vehicleStatus:
+            vehicleStatus = data.dropFirst()
         case .iOSNotify:
             if data.count >= 3 {
                 let text = String(decoding: data.dropFirst(3), as: UTF8.self)

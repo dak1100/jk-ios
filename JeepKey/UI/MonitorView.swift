@@ -6,7 +6,6 @@ struct MonitorView: View {
     @EnvironmentObject var pod: PodLink
     @ObservedObject private var ranging = PodLink.shared.ranging
     @State private var now = Date()
-    @State private var note: String?
     private let clock = Timer.publish(every: 0.5, on: .main, in: .common).autoconnect()
 
     var body: some View {
@@ -21,22 +20,41 @@ struct MonitorView: View {
                 Section("UWB") {
                     row("Distance (phone)", ranging.distance.map { String(format: "%.2f m", $0) } ?? "—")
                     row("Distance (pod)", podDistanceText)
+                    row("Pod range msgs", "\(pod.podRangeCount)")
                     row("Session", ranging.status)
                     Toggle("Background mode", isOn: $ranging.backgroundMode)
                     Button("Restart ranging") { pod.restartRanging() }
                 }
+                Section("Phone key") {
+                    row("Key", CommandKey.fingerprint())
+                    row("Enrolled", pod.enrolledSlot.map { "slot \($0)" } ?? "no")
+                    Button("Enrol this phone") { pod.enroll() }
+                        .disabled(!(pod.state == .ready || pod.state == .connected))
+                    if pod.enrolledSlot != nil {
+                        Button("Forget enrolment on phone", role: .destructive) { pod.forgetEnrolment() }
+                    }
+                }
                 Section {
-                    HStack(spacing: 12) {
-                        command("Lock", "lock.fill")
-                        command("Unlock", "lock.open.fill")
-                        command("Start", "power")
+                    HStack(spacing: 8) {
+                        command(.lock, "lock.fill")
+                        command(.unlock, "lock.open.fill")
                     }
                     .buttonStyle(.borderedProminent)
+                    HStack(spacing: 8) {
+                        command(.remoteStart, "power")
+                        command(.stop, "stop.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if let s = pod.commandStatus {
+                        Text(s).font(.footnote)
+                    }
+                    if let v = pod.vehicleStatus {
+                        row("Vehicle status", v.hex)
+                    }
                     if !pod.inRange {
                         Text(pod.state == .ready || pod.state == .connected ? "Out of range" : "Not connected")
                             .font(.footnote).foregroundColor(.secondary)
                     }
-                    if let note { Text(note).font(.footnote).foregroundColor(.orange) }
                 } header: { Text("Commands") }
                 Section("Log") {
                     ForEach(pod.log.prefix(60), id: \.self) { line in
@@ -55,14 +73,13 @@ struct MonitorView: View {
         HStack { Text(k); Spacer(); Text(v).foregroundColor(color).monospacedDigit() }
     }
 
-    private func command(_ title: String, _ icon: String) -> some View {
+    private func command(_ cmd: PodCommand, _ icon: String) -> some View {
         Button {
-            // Signed commands come in the next step (challenge-response with the pod).
-            note = "\(title): not wired yet in this test build"
+            pod.sendCommand(cmd)
         } label: {
-            Label(title, systemImage: icon).frame(maxWidth: .infinity)
+            Label(cmd.title, systemImage: icon).frame(maxWidth: .infinity)
         }
-        .disabled(!pod.inRange)
+        .disabled(!pod.inRange || pod.pendingCommand != nil)
     }
 
     private var stale: Bool {
