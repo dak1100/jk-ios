@@ -38,7 +38,7 @@ struct MainView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Text("Jeep Remote").font(.title3.weight(.bold))
+                    Text("Remote").font(.title3.weight(.bold))
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     NavigationLink("Details") { MonitorView() }
