@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Main screen: Bluetooth link status, four large command buttons, and
-/// step-by-step feedback for the last command (sent -> pod received -> signed -> result).
+/// a one-line confirmation for the last command (details in the log).
 struct MainView: View {
     @EnvironmentObject var pod: PodLink
     @ObservedObject private var ranging = PodLink.shared.ranging
@@ -16,6 +16,7 @@ struct MainView: View {
                     if showSetup { setupCard }
                     statusCard
                     if let v = pod.vehicle { vehicleCard(v) }
+                    commandBanner
                     LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
                               spacing: 12) {
                         bigButton(.lock, "lock.fill", .blue)
@@ -27,7 +28,6 @@ struct MainView: View {
                         Text("Remote start run time: \(pod.remoteRunMinutes) min").lineLimit(1).minimumScaleFactor(0.7)
                     }
                     .padding(.horizontal, 4)
-                    feedbackCard
                     if pod.enrolledSlot == nil {
                         Text("This phone isn't enrolled yet. Open Details and tap \"Enrol this phone\".")
                             .font(.footnote).foregroundColor(.orange).multilineTextAlignment(.center)
@@ -35,9 +35,14 @@ struct MainView: View {
                 }
                 .padding()
             }
-            .navigationTitle("Jeep Key")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                NavigationLink("Details") { MonitorView() }
+                ToolbarItem(placement: .principal) {
+                    Text("Jeep Remote").font(.title3.weight(.bold))
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    NavigationLink("Details") { MonitorView() }
+                }
             }
         }
         .navigationViewStyle(.stack)
@@ -57,7 +62,7 @@ struct MainView: View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Set up your key pod").font(.headline)
             if setup.legacyPodID != nil {
-                Text("This phone is already paired with a pod. Move that pairing to Apple's accessory setup so iOS can reopen Jeep Key in the background, even after you swipe it away or restart the phone.")
+                Text("This phone is already paired with a pod. Move that pairing to Apple's accessory setup so iOS can reopen the app in the background, even after you swipe it away or restart the phone.")
                     .font(.footnote).foregroundColor(.secondary)
             } else {
                 Text("Make sure the pod is powered and near the phone, then pick it in the list iOS shows.")
@@ -163,46 +168,68 @@ struct MainView: View {
         .disabled(!pod.inRange || pod.pendingCommand != nil)
     }
 
-    // MARK: Feedback
+    // MARK: Command confirmation
+    // One status line per command; the step-by-step text stays in the Details log.
 
-    @ViewBuilder private var feedbackCard: some View {
+    private enum BannerState { case working, done, warning, failed }
+
+    private func banner(for cmd: PodCommand) -> (BannerState, String) {
+        let ok = pod.lastResultOK
+        if ok == nil {
+            switch cmd {
+            case .lock: return (.working, "Locking…")
+            case .unlock: return (.working, "Unlocking…")
+            case .remoteStart: return (.working, "Starting…")
+            case .stop: return (.working, "Stopping…")
+            default: return (.working, "\(cmd.title)…")
+            }
+        }
+        if ok == false {
+            if pod.commandStep < 4 { return (.failed, "\(cmd.title) failed: no answer") }
+            return (.failed, "\(cmd.title) not done")
+        }
+        switch cmd {
+        case .lock: return (.done, "Doors locked")
+        case .unlock: return (.done, "Doors unlocked")
+        case .stop: return (.done, "Engine stopped")
+        case .remoteStart:
+            if pod.vehicle?.remoteRunning ?? false { return (.done, "Engine running") }
+            if pod.awaitingEngine { return (.working, "Starting engine…") }
+            return (.warning, "Engine not confirmed")
+        default: return (.done, "\(cmd.title) done")
+        }
+    }
+
+    @ViewBuilder private var commandBanner: some View {
         if let cmd = pod.lastCommand {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text(cmd.title).font(.headline)
-                    Spacer()
-                    if let ok = pod.lastResultOK {
-                        Image(systemName: ok ? "checkmark.circle.fill" : "xmark.octagon.fill")
-                            .font(.title2).foregroundColor(ok ? .green : .red)
-                    } else {
-                        ProgressView()
-                    }
-                }
-                step(1, "Sent to Jeep")
-                step(2, "Jeep received it")
-                step(3, "Signed by this phone")
-                step(4, "Jeep answered")
-                if let s = pod.commandStatus {
-                    Text(s).font(.subheadline)
-                        .foregroundColor(pod.lastResultOK == false ? .red : .primary)
-                }
-                if cmd == .remoteStart && pod.lastResultOK == true {
-                    let running = pod.vehicle?.remoteRunning ?? false
-                    HStack(spacing: 8) {
-                        if running {
-                            Image(systemName: "checkmark.circle.fill").foregroundColor(.green)
-                        } else if pod.awaitingEngine {
-                            ProgressView()
-                        } else {
-                            Image(systemName: "exclamationmark.triangle.fill").foregroundColor(.orange)
+            let b = banner(for: cmd)
+            let st = b.0, text = b.1
+            let color: Color = st == .done ? .green : (st == .failed ? .red : (st == .warning ? .orange : .accentColor))
+            VStack(spacing: 8) {
+                HStack(spacing: 12) {
+                    Group {
+                        switch st {
+                        case .working: ProgressView()
+                        case .done: Image(systemName: "checkmark.circle.fill")
+                        case .warning: Image(systemName: "exclamationmark.triangle.fill")
+                        case .failed: Image(systemName: "xmark.octagon.fill")
                         }
-                        Text(running ? "Engine running" : (pod.awaitingEngine ? "Waiting for engine to run" : "Engine not confirmed"))
-                            .font(.subheadline.weight(.semibold))
                     }
+                    .font(.title2).foregroundColor(color).frame(width: 30)
+                    Text(text).font(.headline).lineLimit(1).minimumScaleFactor(0.7)
+                    Spacer()
+                }
+                if st == .failed || st == .warning, let why = pod.commandStatus {
+                    Text(why).font(.caption).foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading).lineLimit(2)
+                }
+                if st == .working && pod.lastResultOK == nil {
+                    ProgressView(value: Double(min(pod.commandStep, 4)), total: 4).tint(color)
                 }
             }
             .padding()
-            .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
+            .background(RoundedRectangle(cornerRadius: 14).fill(color.opacity(0.12)))
+            .animation(.easeInOut(duration: 0.2), value: text)
         }
     }
 
@@ -216,16 +243,5 @@ struct MainView: View {
         }
         .padding()
         .background(RoundedRectangle(cornerRadius: 14).fill(Color(.secondarySystemBackground)))
-    }
-
-    private func step(_ n: Int, _ text: String) -> some View {
-        let done = pod.commandStep >= n
-        let failedHere = pod.lastResultOK == false && pod.commandStep == n - 1
-        return HStack(spacing: 8) {
-            Image(systemName: done ? "checkmark.circle.fill" : (failedHere ? "xmark.circle" : "circle"))
-                .foregroundColor(done ? .green : (failedHere ? .red : .secondary))
-            Text(text).foregroundColor(done ? .primary : .secondary)
-        }
-        .font(.subheadline)
     }
 }

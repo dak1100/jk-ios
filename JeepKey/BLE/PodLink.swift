@@ -378,6 +378,7 @@ final class PodLink: NSObject, ObservableObject {
                 guard let self, self.awaitingEngine else { return }
                 self.awaitingEngine = false
                 self.commandStatus = "Start accepted, but no running engine reported within 30 s"
+                self.addLog("Start accepted, but no running engine reported within 30 s")
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
             }
         }
@@ -533,6 +534,7 @@ final class PodLink: NSObject, ObservableObject {
                 if awaitingEngine && v.remoteRunning {
                     awaitingEngine = false
                     commandStatus = "Engine running (remote start, \(remoteRunMinutes) min)"
+                    addLog(commandStatus ?? "")
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                 }
             }
