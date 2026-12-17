@@ -23,15 +23,6 @@ struct MainView: View {
                         bigButton(.remoteStart, "power", .green)
                         bigButton(.stop, "stop.fill", .red)
                     }
-                    Button {
-                        pod.sendCommand(.startPermit)
-                    } label: {
-                        Label("Start permit (bench)", systemImage: "key.fill")
-                            .font(.headline).lineLimit(1).minimumScaleFactor(0.7)
-                            .frame(maxWidth: .infinity, minHeight: 50)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(!pod.inRange || pod.pendingCommand != nil)
                     Stepper(value: $pod.remoteRunMinutes, in: 5...30, step: 5) {
                         Text("Remote start run time: \(pod.remoteRunMinutes) min").lineLimit(1).minimumScaleFactor(0.7)
                     }
